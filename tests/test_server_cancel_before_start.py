@@ -187,3 +187,69 @@ async def test_reset_after_handler_started_still_clean(config):
     assert env.handler_log  # handler did run before the reset
     assert not env.proto.processor.streams
     assert _deficit(env.proto) == 0
+
+
+@pytest.mark.asyncio
+async def test_released_stream_second_release_raises_keyerror(config):
+    """The done-callback's ``except KeyError`` no-op is load-bearing: it
+    relies on ``release_stream`` raising ``KeyError`` for an already-released
+    stream.  If a rebased upstream ever makes release idempotent, a second
+    call would acknowledge the stream's bytes twice (over-crediting the
+    window instead of leaking it) — this test makes that semantic change
+    fail loudly."""
+    env = _Env(config)
+    await asyncio.sleep(0.01)
+
+    captured = []
+    orig_accept = env.handler.accept
+
+    def accept(stream, headers, release_stream):
+        captured.append(release_stream)
+        orig_accept(stream, headers, release_stream)
+
+    env.handler.accept = accept
+    reset_bytes = env.send_request(1, b'x' * 100_000,
+                                   reset_in_same_batch=False)
+    await asyncio.sleep(0.01)  # handler takes its first steps
+    env.proto.data_received(reset_bytes)
+    await asyncio.sleep(0.05)
+
+    # handler ran, its finally released the stream, and the done-callback's
+    # second release was absorbed — with every byte acknowledged exactly once
+    assert not env.proto.processor.streams
+    assert _deficit(env.proto) == 0
+    with pytest.raises(KeyError):
+        captured[0]()
+
+
+@pytest.mark.asyncio
+async def test_connection_lost_with_inflight_streams(config):
+    """Dropping the connection with both a started (parked mid-stream) and a
+    never-started handler in flight must not let any release path write to
+    the closed h2 state machine or surface loop-level callback errors."""
+    env = _Env(config)
+    await asyncio.sleep(0.01)
+    payload = b'x' * 100_000
+
+    env.send_request(1, payload, reset_in_same_batch=False)  # parked handler
+    await asyncio.sleep(0.01)
+    # second stream: HEADERS+DATA delivered, connection dropped before its
+    # handler task gets a first step
+    env.client.send_headers(3, REQUEST_HEADERS)
+    framed = _grpc_frame(payload)
+    for i in range(0, len(framed), 16384):
+        env.client.send_data(3, framed[i:i + 16384])
+    env.proto.data_received(env.client.data_to_send())
+
+    errors = []
+    loop = asyncio.get_event_loop()
+    prev = loop.get_exception_handler()
+    loop.set_exception_handler(lambda l, ctx: errors.append(ctx))
+    try:
+        env.proto.connection_lost(None)
+        await asyncio.sleep(0.05)  # drain cancellations and done-callbacks
+    finally:
+        loop.set_exception_handler(prev)
+
+    assert errors == []
+    assert not env.proto.processor.streams

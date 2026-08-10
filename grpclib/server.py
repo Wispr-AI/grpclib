@@ -493,7 +493,7 @@ class _GC(abc.ABC):
             self.__gc_collect__()
 
 
-def _release_if_cancelled_early(
+def _release_if_cancelled_early(  # WISPR-PATCH: cancel-before-first-step flow-control leak fix
     release_stream: Callable[[], Any],
     task: 'asyncio.Task[None]',
 ) -> None:
@@ -553,7 +553,7 @@ class Handler(_GC, AbstractHandler):
             self.mapping, stream, headers, self.codec,
             self.status_details_codec, self.dispatch, release_stream,
         ))
-        task.add_done_callback(
+        task.add_done_callback(  # WISPR-PATCH: cancel-before-first-step flow-control leak fix
             lambda t: _release_if_cancelled_early(release_stream, t),
         )
         self._tasks[stream] = task

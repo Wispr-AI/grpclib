@@ -193,10 +193,11 @@ async def test_reset_after_handler_started_still_clean(config):
 async def test_released_stream_second_release_raises_keyerror(config):
     """The done-callback's ``except KeyError`` no-op is load-bearing: it
     relies on ``release_stream`` raising ``KeyError`` for an already-released
-    stream.  If a rebased upstream ever makes release idempotent, a second
-    call would acknowledge the stream's bytes twice (over-crediting the
-    window instead of leaking it) — this test makes that semantic change
-    fail loudly."""
+    stream.  (A second release cannot over-credit the window either way —
+    ``Buffer.unacked_size()`` drains destructively, so it acks 0 — but the
+    ``KeyError`` contract is what the callback's absorb depends on.)  If a
+    rebased upstream changes release semantics, e.g. makes it idempotent,
+    this test fails loudly so the interaction gets re-reviewed."""
     env = _Env(config)
     await asyncio.sleep(0.01)
 
@@ -225,18 +226,22 @@ async def test_released_stream_second_release_raises_keyerror(config):
 @pytest.mark.asyncio
 async def test_connection_lost_with_inflight_streams(config):
     """Dropping the connection with both a started (parked mid-stream) and a
-    never-started handler in flight must not let any release path write to
-    the closed h2 state machine or surface loop-level callback errors."""
+    never-started handler in flight: the never-started stream must still be
+    released (``processor.streams`` drains), and no release path may write
+    to the closed h2 state machine.  The never-started stream carries more
+    unacked DATA than h2's WINDOW_UPDATE emission threshold (half the 4 MiB
+    connection window), so an ack not guarded by ``is_closing()`` would
+    build a real frame for the deleted transport and surface as a loop
+    callback error."""
     env = _Env(config)
     await asyncio.sleep(0.01)
-    payload = b'x' * 100_000
 
-    env.send_request(1, payload, reset_in_same_batch=False)  # parked handler
+    env.send_request(1, b'x' * 100_000, reset_in_same_batch=False)  # parked
     await asyncio.sleep(0.01)
     # second stream: HEADERS+DATA delivered, connection dropped before its
     # handler task gets a first step
     env.client.send_headers(3, REQUEST_HEADERS)
-    framed = _grpc_frame(payload)
+    framed = _grpc_frame(b'x' * 3_000_000)  # > 2 MiB emission threshold
     for i in range(0, len(framed), 16384):
         env.client.send_data(3, framed[i:i + 16384])
     env.proto.data_received(env.client.data_to_send())

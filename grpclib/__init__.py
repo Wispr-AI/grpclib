@@ -1,7 +1,7 @@
 from .const import Status
 from .exceptions import GRPCError
 
-__version__ = '0.4.9+wispr.2'
+__version__ = '0.4.9+wispr.3'
 
 __all__ = (
     'Status',

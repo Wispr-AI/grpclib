@@ -582,6 +582,36 @@ class _ChannelState(enum.IntEnum):
     TRANSIENT_FAILURE = 4
 
 
+def _close_unowned_protocol(protocol: Optional[H2Protocol]) -> None:
+    # A connect that is cancelled or fails after connection_made() leaves a
+    # protocol that no Channel owns, with its keepalive timer armed. asyncio
+    # closes the transport of such a connect and calls connection_lost(),
+    # which closes the protocol. uvloop can close the socket and call nothing:
+    # the timer stays armed, and a ping sent by it, or a TLS read that uvloop
+    # had already queued, writes to the closed socket and the loop reports an
+    # error.
+    # A transport that still reports itself open was left like that. Abort
+    # it, which also stops uvloop's TLS layer (close() would start a TLS
+    # shutdown on the closed socket), and close the protocol.
+    # A transport that reports itself closing gets connection_lost() from
+    # asyncio, but uvloop drops that call when the peer closed just before
+    # the connect was cancelled. Only the keepalive timers are cancelled
+    # there, which leaves nothing that starts a write: a loop that does call
+    # connection_lost() can first deliver data it had already read, which
+    # needs the HTTP/2 state intact.
+    # Before connection_made() the protocol has no processor and no timer.
+    if protocol is not None and hasattr(protocol, 'processor'):
+        connection = protocol.connection
+        if connection.is_closing():
+            if connection._ping_handle is not None:
+                connection._ping_handle.cancel()
+            if connection._close_by_ping_handler is not None:
+                connection._close_by_ping_handler.cancel()
+        else:
+            connection._transport.abort()
+            protocol.processor.close()
+
+
 class Channel:
     """
     Represents a connection to the server, which can be used with generated
@@ -606,6 +636,7 @@ class Channel:
         channel.close()
     """
     _protocol = None
+    _connecting: Optional[H2Protocol] = None
 
     # stats
     _calls_started = 0
@@ -710,10 +741,14 @@ class Channel:
     def _protocol_factory(self) -> H2Protocol:
         return H2Protocol(Handler(), self._config, self._h2_config)
 
+    def _connecting_protocol_factory(self) -> H2Protocol:
+        self._connecting = self._protocol_factory()
+        return self._connecting
+
     async def _create_connection(self) -> H2Protocol:
         if self._path is not None:
             _, protocol = await self._loop.create_unix_connection(
-                self._protocol_factory,
+                self._connecting_protocol_factory,
                 self._path,
                 ssl=self._ssl,
                 server_hostname=(
@@ -723,7 +758,7 @@ class Channel:
             )
         else:
             _, protocol = await self._loop.create_connection(
-                self._protocol_factory,
+                self._connecting_protocol_factory,
                 self._host,
                 self._port,
                 ssl=self._ssl,
@@ -751,6 +786,10 @@ class Channel:
                         raise
                     else:
                         self._state = _ChannelState.READY
+                    finally:
+                        connecting, self._connecting = self._connecting, None
+                        if connecting is not self._protocol:
+                            _close_unowned_protocol(connecting)
         return cast(H2Protocol, self._protocol)
 
     # https://python-hyper.org/projects/h2/en/stable/negotiating-http2.html

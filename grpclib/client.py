@@ -582,6 +582,7 @@ class _ChannelState(enum.IntEnum):
     TRANSIENT_FAILURE = 4
 
 
+# WISPR-PATCH: cancelled-connect timer leak fix
 def _close_unowned_protocol(protocol: Optional[H2Protocol]) -> None:
     # A connect that is cancelled or fails after connection_made() leaves a
     # protocol that no Channel owns, with its keepalive timer armed. asyncio
@@ -636,6 +637,7 @@ class Channel:
         channel.close()
     """
     _protocol = None
+    # WISPR-PATCH: cancelled-connect timer leak fix
     _connecting: Optional[H2Protocol] = None
 
     # stats
@@ -741,6 +743,7 @@ class Channel:
     def _protocol_factory(self) -> H2Protocol:
         return H2Protocol(Handler(), self._config, self._h2_config)
 
+    # WISPR-PATCH: cancelled-connect timer leak fix
     def _connecting_protocol_factory(self) -> H2Protocol:
         self._connecting = self._protocol_factory()
         return self._connecting
@@ -748,6 +751,7 @@ class Channel:
     async def _create_connection(self) -> H2Protocol:
         if self._path is not None:
             _, protocol = await self._loop.create_unix_connection(
+                # WISPR-PATCH: cancelled-connect timer leak fix
                 self._connecting_protocol_factory,
                 self._path,
                 ssl=self._ssl,
@@ -758,6 +762,7 @@ class Channel:
             )
         else:
             _, protocol = await self._loop.create_connection(
+                # WISPR-PATCH: cancelled-connect timer leak fix
                 self._connecting_protocol_factory,
                 self._host,
                 self._port,
@@ -786,6 +791,7 @@ class Channel:
                         raise
                     else:
                         self._state = _ChannelState.READY
+                    # WISPR-PATCH: cancelled-connect timer leak fix
                     finally:
                         connecting, self._connecting = self._connecting, None
                         if connecting is not self._protocol:
